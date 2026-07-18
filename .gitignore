@@ -171,3 +171,6 @@ analysis_summary_debug.txt
 web_ui/node_modules/
 web_ui/dist/
 .playwright-mcp/
+
+# PyInstaller spec for the web app is source, not build output
+!play_web.spec

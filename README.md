@@ -6,6 +6,26 @@ Created by Alex Duffy @Alx-Ai & Tyler Marques @Tylermarques
 
 This repository extends the original [Diplomacy](https://github.com/diplomacy/diplomacy) project with sophisticated AI agents powered by Large Language Models (LLMs). Each power in the game is controlled by an autonomous agent that maintains state, forms relationships, conducts negotiations, and makes strategic decisions.
 
+## 🗺️ Play in your browser (human vs six AIs)
+
+A full live web interface — "The Map Room" — lets one human play a power against six AI opponents: an interactive map with click-to-order entry (only engine-legal orders are offered), telegraph-style negotiations, animated adjudication, a phase ledger for reviewing past turns, and save/resume.
+
+```bash
+# one-time frontend build
+cd web_ui && npm install && npm run build && cd ..
+
+# start playing (opens your browser at http://127.0.0.1:8642)
+./.venv/bin/python play_web.py
+```
+
+- **No API key needed to try it**: choose `demo:balanced` opponents on the start screen — instant, free, fully offline (scripted, not smart).
+- **Real opponents without an API key**: `claudecode:sonnet` (or `claudecode:opus`) runs the six powers through your local Claude Code CLI login — genuine negotiation and play; expect a minute or two per season.
+- **API opponents**: a model id such as `openai-responses:gpt-5.6-luna:low` (needs `OPENAI_API_KEY` in `.env`), or seven comma-separated ids in power order.
+- Games save after every phase into `results/` and appear under **Saved campaigns** for resume.
+- Terminal play still works via `lm_game.py --human_power FRANCE ...`; both interfaces share the same game loop.
+
+**Windows**: the *Windows Build* GitHub Actions workflow produces a self-contained `AI-Diplomacy-Windows.zip` (no Python or Node needed — unzip, run `AI-Diplomacy.exe`). Trigger it from the Actions tab, or build locally with `pyinstaller play_web.spec` after the frontend build.
+
 ## Key Features
 
 ### 🤖 Stateful AI Agents
@@ -272,6 +292,33 @@ python lm_game.py --run_dir results/game_run_004 \
 # Use a custom prompts directory
 python lm_game.py --run_dir results/game_run_005 --prompts_dir ./prompts/my_variants
 ```
+
+### Play against six AI powers in the terminal
+
+Use `--human_power` to control one power yourself. The terminal shows the
+public board, the messages visible to your power, and only legal orders. Pick
+an order by its displayed number, paste an exact displayed order, or press
+Enter to select a hold where one is legal.
+
+```bash
+# Put the provider key for your chosen model in .env first.
+# The selected power is not sent to an LLM or charged for model calls.
+python lm_game.py \
+  --human_power FRANCE \
+    --models "openai-responses:gpt-5.6-luna:low" \
+  --max_year 1901 \
+  --num_negotiation_rounds 2 \
+  --run_dir results/human_vs_ai_france
+```
+
+Use one model ID to assign it to all six AI powers, or pass seven comma-separated
+model IDs in the normal power order. The entry corresponding to `--human_power`
+is ignored and recorded as `human` in the game metadata. To resume a human game,
+pass the same `--human_power` and `--run_dir` values again.
+
+For a cheap first smoke test, use `--max_year 1901` and
+`--num_negotiation_rounds 0`. That still exercises movement, retreats, and
+adjustments without committing to a full game.
 
 ### Setting `--models` (quick guide)
 
