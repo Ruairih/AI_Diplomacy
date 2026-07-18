@@ -11,18 +11,7 @@ Control 18 supply centers. Nothing else will do.
   - Only fleets need coast specification.
 5. Aim to issue an order for all of your units. Holds tend to be wasted orders.
 
-Your Task:
-1. Reason
-  - comprehensive reasoning about your move decisions
-2. Output Moves in JSON
-  - aim to return an order for each of your units.
-
-Respond with this exact format:
-
-Reasoning:
-(Your reasoning goes here)
-
-PARSABLE OUTPUT:
-{{
+Return only this JSON object, with no reasoning, Markdown, or other text:
+{
   "orders": ["order1", "order2", ...]
-}}
+}

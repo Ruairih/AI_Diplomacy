@@ -1046,8 +1046,12 @@ class DeepSeekClient(BaseModelClient):
 
 class OpenAIResponsesClient(BaseModelClient):
     """
-    For OpenAI o3-pro model using the new Responses API endpoint.
-    This client makes direct HTTP requests to the v1/responses endpoint.
+    OpenAI client for reasoning models using the Responses API endpoint.
+
+    The implementation deliberately uses the stable ``instructions`` and
+    ``input`` fields rather than treating a particular output-array index as
+    part of the API contract.  Reasoning output is optional, so the final
+    assistant message is not necessarily output[1].
     """
 
     def __init__(self, model_name: str, prompts_dir: Optional[str] = None, api_key: Optional[str] = None, reasoning_effort: Optional[str] = None):
@@ -1060,13 +1064,17 @@ class OpenAIResponsesClient(BaseModelClient):
             raise ValueError("OPENAI_API_KEY environment variable is required")
         self.base_url = "https://api.openai.com/v1/responses"
         self._session = None  # Lazy initialization for connection pooling
+        # One stalled request should not block all seven powers indefinitely.
+        self.request_timeout_seconds = 75
         self.reasoning_effort = reasoning_effort  # For models that support reasoning effort
         logger.info(f"[{self.model_name}] Initialized OpenAI Responses API client with reasoning_effort={reasoning_effort}")
 
     async def _get_session(self) -> aiohttp.ClientSession:
         """Get or create the aiohttp session for connection pooling."""
         if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession()
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=self.request_timeout_seconds)
+            )
         return self._session
 
     async def close(self):
@@ -1076,72 +1084,50 @@ class OpenAIResponsesClient(BaseModelClient):
 
     async def generate_response(self, prompt: str, temperature: float = 0.0, inject_random_seed: bool = True) -> str:
         try:
-            # The Responses API uses a different format than chat completions
-            # Combine system prompt and user prompt into a single input
             system_prompt_content = self.system_prompt
             if inject_random_seed:
                 random_seed = generate_random_seed()
                 system_prompt_content = f"{random_seed}\n\n{self.system_prompt}"
 
-            full_prompt = f"{system_prompt_content}\n\n{prompt}\n\nPROVIDE YOUR RESPONSE BELOW:"
-
-            # Prepare the request payload
             payload = {
                 "model": self.model_name,
-                "input": full_prompt,
+                "instructions": system_prompt_content,
+                "input": (
+                    prompt
+                    + "\n\nReturn only the requested final format. Do not add a separate reasoning or explanation section."
+                ),
+                "max_output_tokens": self.max_tokens,
             }
 
-            # The Responses API uses max_output_tokens for all models
-            payload["max_output_tokens"] = self.max_tokens
-            
-            # Only add temperature for models that support it
-            models_without_temp = ['o3', 'o4-mini', 'gpt-5-reasoning-alpha-2025-07-19', 'nectarine-alpha-2025-07-25', 'nectarine-alpha-new-reasoning-effort-2025-07-25']
-            if self.model_name not in models_without_temp:
+            # GPT-5 reasoning models do not support sampling temperature.
+            if not (self.model_name.startswith("gpt-5") or self.model_name.startswith("o")):
                 payload["temperature"] = temperature
 
-            # Add reasoning effort for models that support it
-            reasoning_models = ['gpt-5-reasoning-alpha-2025-07-19', 'o4-mini', 'nectarine-alpha-2025-07-25', 'o4-mini-alpha-2025-07-11', 'nectarine-alpha-new-reasoning-effort-2025-07-25']
-            if self.reasoning_effort and self.model_name in reasoning_models:
+            if self.reasoning_effort and (self.model_name.startswith("gpt-5") or self.model_name.startswith("o")):
                 payload["reasoning"] = {"effort": self.reasoning_effort}
+
+            # GPT-5.6 supports this Responses API control.  Diplomacy turns
+            # need compact, machine-readable answers rather than exposition.
+            if self.model_name.startswith("gpt-5.6"):
+                payload["text"] = {"verbosity": "low"}
 
             headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"}
 
             # Make the API call using the pooled session
             session = await self._get_session()
             async with session.post(self.base_url, json=payload, headers=headers) as response:
-                response.raise_for_status()  # Will raise for non-2xx responses
+                if response.status >= 400:
+                    body = await response.text()
+                    raise aiohttp.ClientResponseError(
+                        response.request_info,
+                        response.history,
+                        status=response.status,
+                        message=body[:3_000],
+                        headers=response.headers,
+                    )
                 response_data = await response.json()
-
-                # Extract the text from the nested response structure
-                try:
-                    outputs = response_data.get("output", [])
-                    if len(outputs) < 2:
-                        # Log the actual response for debugging
-                        logger.error(f"[{self.model_name}] Response structure: {json.dumps(response_data, indent=2)}")
-                        raise ValueError(f"[{self.model_name}] Unexpected output structure: 'output' list has < 2 items.")
-
-                    message_output = outputs[1]
-                    if message_output.get("type") != "message":
-                        raise ValueError(f"[{self.model_name}] Expected 'message' type in output[1], got '{message_output.get('type')}'.")
-
-                    content_list = message_output.get("content", [])
-                    if not content_list:
-                        raise ValueError(f"[{self.model_name}] Empty 'content' list in message output.")
-
-                    text_content = ""
-                    for content_item in content_list:
-                        if content_item.get("type") == "output_text":
-                            text_content = content_item.get("text", "")
-                            break
-
-                    if not text_content:
-                        raise ValueError(f"[{self.model_name}] No 'output_text' found in content or it was empty.")
-
-                    return text_content.strip()
-
-                except (KeyError, IndexError, TypeError) as e:
-                    # Wrap parsing error in a more informative exception
-                    raise ValueError(f"[{self.model_name}] Error parsing response structure: {e}") from e
+                self._log_usage(response_data)
+                return self._extract_output_text(response_data)
 
         except aiohttp.ClientError as e:
             logger.error(f"[{self.model_name}] HTTP client error in generate_response: {e}")
@@ -1149,6 +1135,41 @@ class OpenAIResponsesClient(BaseModelClient):
         except Exception as e:
             logger.error(f"[{self.model_name}] Unexpected error in generate_response: {e}")
             raise
+
+    def _log_usage(self, response_data: Dict) -> None:
+        """Log API-reported token usage so completed games can be costed exactly."""
+        usage = response_data.get("usage") or {}
+        if not usage:
+            return
+
+        input_details = usage.get("input_tokens_details") or {}
+        output_details = usage.get("output_tokens_details") or {}
+        logger.info(
+            "[%s] Responses usage: input=%s (cached=%s), output=%s (reasoning=%s)",
+            self.model_name,
+            usage.get("input_tokens", 0),
+            input_details.get("cached_tokens", 0),
+            usage.get("output_tokens", 0),
+            output_details.get("reasoning_tokens", 0),
+        )
+
+    def _extract_output_text(self, response_data: Dict) -> str:
+        """Return text from the final message, whether or not reasoning items exist."""
+        text_parts = []
+        for output in response_data.get("output", []):
+            if output.get("type") != "message":
+                continue
+            for content in output.get("content", []):
+                if content.get("type") == "output_text" and content.get("text"):
+                    text_parts.append(content["text"])
+
+        text = "\n".join(text_parts).strip()
+        if text:
+            return text
+        raise ValueError(
+            f"[{self.model_name}] Responses API returned no output_text message. "
+            f"Output item types: {[item.get('type') for item in response_data.get('output', [])]}"
+        )
 
 
 class OpenRouterClient(BaseModelClient):
@@ -1428,6 +1449,8 @@ class Prefix(StrEnum):
     DEEPSEEK          = "deepseek"
     OPENROUTER        = "openrouter"
     TOGETHER          = "together"
+    DEMO              = "demo"
+    CLAUDE_CODE       = "claudecode"
 
 def load_model_client(model_id: str, prompts_dir: Optional[str] = None) -> BaseModelClient:
     """
@@ -1435,30 +1458,34 @@ def load_model_client(model_id: str, prompts_dir: Optional[str] = None) -> BaseM
         gpt-4o
         anthropic:claude-3.7-sonnet
         openai:llama-3-2-3b@https://localhost:8000#myapikey
-        gpt-5-reasoning-alpha-2025-07-19:minimal
+        openai-responses:gpt-5.6-luna:low
     and returns the appropriate client.
 
     • If a prefix is omitted the function falls back to the original
       heuristic mapping exactly as before.
     • If an inline API-key ('#…') is present it overrides environment vars.
-    • For reasoning models, effort can be specified with :minimal, :medium, or :high
+    • For Responses reasoning models, an effort suffix may be supplied as
+      ``:none``, ``:minimal``, ``:low``, ``:medium``, ``:high``, ``:xhigh``,
+      or ``:max``.
     """
-    # Extract reasoning effort if present (before general parsing)
-    reasoning_effort = None
-    actual_model_id = model_id
-    
-    # Check if this is a reasoning model with effort specified
-    reasoning_models = ['gpt-5-reasoning-alpha-2025-07-19', 'o4-mini', 'nectarine-alpha-2025-07-25', 'nectarine-alpha-new-reasoning-effort-2025-07-25']
-    for model in reasoning_models:
-        if model_id.startswith(model + ':'):
-            parts = model_id.split(':', 1)
-            effort_part = parts[1]
-            # Check if the effort part is valid before treating it as effort
-            # (it could be a prefix like "openai:")
-            if effort_part.lower() in ['minimal', 'medium', 'high']:
-                actual_model_id = parts[0]
-                reasoning_effort = effort_part.lower()
-                break
+    valid_efforts = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+    raw_without_key, key_separator, inline_key = model_id.strip().partition("#")
+    raw_without_base, base_separator, inline_base = raw_without_key.partition("@")
+    potential_prefix, prefix_separator, potential_model = raw_without_base.partition(":")
+    has_known_prefix = prefix_separator and potential_prefix.lower() in {item.value for item in Prefix}
+    model_with_optional_effort = potential_model if has_known_prefix else raw_without_base
+    bare_model, effort_separator, possible_effort = model_with_optional_effort.rpartition(":")
+
+    reasoning_effort = possible_effort.lower() if effort_separator and possible_effort.lower() in valid_efforts else None
+    if reasoning_effort:
+        rebuilt = f"{potential_prefix}:" if has_known_prefix else ""
+        actual_model_id = rebuilt + bare_model
+        if base_separator:
+            actual_model_id += "@" + inline_base
+        if key_separator:
+            actual_model_id += "#" + inline_key
+    else:
+        actual_model_id = model_id
     
     spec = _parse_model_spec(actual_model_id)
     logger.info(f"[load_model_client] Loading client for model_id='{model_id}', parsed spec: prefix={spec.prefix}, model={spec.model}, reasoning_effort={reasoning_effort}")
@@ -1476,7 +1503,7 @@ def load_model_client(model_id: str, prompts_dir: Optional[str] = None) -> BaseM
             raise ValueError(
                 f"[load_model_client] unknown prefix '{spec.prefix}'. "
                 "Allowed prefixes: openai, openai-requests, openai-responses, "
-                "anthropic, gemini, deepseek, openrouter, together."
+                "anthropic, gemini, deepseek, openrouter, together, demo, claudecode."
             ) from exc
 
         match pref:
@@ -1506,6 +1533,17 @@ def load_model_client(model_id: str, prompts_dir: Optional[str] = None) -> BaseM
                 return OpenRouterClient(spec.model, prompts_dir)
             case Prefix.TOGETHER:
                 return TogetherAIClient(spec.model, prompts_dir)
+            case Prefix.DEMO:
+                # Imported lazily: demo_client imports BaseModelClient from here.
+                from .demo_client import DemoModelClient
+
+                # Keep the full "demo:<style>" id so saved games resume with a
+                # demo client instead of falling through to the heuristics.
+                return DemoModelClient(f"demo:{spec.model}", prompts_dir=prompts_dir)
+            case Prefix.CLAUDE_CODE:
+                from .claude_code_client import ClaudeCodeClient
+
+                return ClaudeCodeClient(f"claudecode:{spec.model}", prompts_dir=prompts_dir)
 
     # ------------------------------------------------------------------ #
     # 2. Heuristic fallback path (identical to the original behaviour)   #
@@ -1515,7 +1553,7 @@ def load_model_client(model_id: str, prompts_dir: Optional[str] = None) -> BaseM
 
     # Check if this is a reasoning model that should use Responses API
     reasoning_models_requiring_responses = ['gpt-5-reasoning-alpha-2025-07-19', 'o4-mini', 'nectarine-alpha-2025-07-25', 'nectarine-alpha-new-reasoning-effort-2025-07-25']
-    if spec.model in reasoning_models_requiring_responses:
+    if spec.model in reasoning_models_requiring_responses or spec.model.startswith("gpt-5"):
         logger.info(f"[load_model_client] Selected OpenAIResponsesClient for reasoning model '{spec.model}'")
         return OpenAIResponsesClient(spec.model, prompts_dir, api_key=inline_key, reasoning_effort=reasoning_effort)
 

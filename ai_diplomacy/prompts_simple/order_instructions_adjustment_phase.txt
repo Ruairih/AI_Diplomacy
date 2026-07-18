@@ -15,18 +15,7 @@ e.g. 'A PAR B', 'F LON B'
 Disband: '[UnitType] [Location] D'
 e.g. 'A PAR D', 'F LON D'
 
-Your Task:
-1. Reason
-  - comprehensive reasoning about your adjustment decisions
-2. Output Moves in JSON
-  - return all build/disband orders needed
-
-Respond with this exact format:
-
-Reasoning:
-(Your reasoning goes here)
-
-PARSABLE OUTPUT:
-{{
+Return only this JSON object, with no reasoning, Markdown, or other text:
+{
   "orders": ["order1", "order2", ...]
-}}
+}

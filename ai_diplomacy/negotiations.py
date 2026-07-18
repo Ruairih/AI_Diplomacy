@@ -1,16 +1,20 @@
+from __future__ import annotations
+
 from dotenv import load_dotenv
 import logging
 import asyncio
-from typing import Dict, TYPE_CHECKING
+from typing import Dict, Optional, TYPE_CHECKING
 
 from diplomacy.engine.message import Message, GLOBAL
 
-from .agent import DiplomacyAgent
+from .events import emit_event
+from .human_controller import HumanController
 from .utils import gather_possible_orders, normalize_recipient_name
 
 if TYPE_CHECKING:
     from .game_history import GameHistory
     from diplomacy import Game
+    from .agent import DiplomacyAgent
 
 logger = logging.getLogger("negotiations")
 logger.setLevel(logging.INFO)
@@ -26,6 +30,8 @@ async def conduct_negotiations(
     model_error_stats: Dict[str, Dict[str, int]],
     log_file_path: str,
     max_rounds: int = 3,
+    human_controller: Optional[HumanController] = None,
+    event_sink=None,
 ):
     """
     Conducts a round-robin conversation among all non-eliminated powers.
@@ -54,6 +60,44 @@ async def conduct_negotiations(
     # We do up to 'max_rounds' single-message turns for each power
     for round_index in range(max_rounds):
         logger.info(f"Negotiation Round {round_index + 1}/{max_rounds}")
+        await emit_event(event_sink, "negotiation_round_started", {
+            "phase": game.current_short_phase,
+            "round_index": round_index,
+            "max_rounds": max_rounds,
+        })
+
+        # The human acts first in each round. Their messages are therefore
+        # visible to the model agents when they compose their replies.
+        if human_controller and not game.powers[human_controller.power_name].is_eliminated():
+            human_messages = await human_controller.collect_messages(game, game_history, round_index, max_rounds)
+            for human_message in human_messages:
+                diplo_message = Message(
+                    phase=game.current_short_phase,
+                    sender=human_controller.power_name,
+                    recipient=human_message.recipient,
+                    message=human_message.content,
+                    time_sent=None,
+                )
+                game.add_message(diplo_message)
+                game_history.add_message(
+                    game.current_short_phase,
+                    human_controller.power_name,
+                    human_message.recipient,
+                    human_message.content,
+                )
+                await emit_event(event_sink, "message_added", {
+                    "phase": game.current_short_phase,
+                    "round_index": round_index,
+                    "sender": human_controller.power_name,
+                    "recipient": human_message.recipient,
+                    "message": human_message.content,
+                })
+                logger.info(
+                    "[%s -> %s] %s...",
+                    human_controller.power_name,
+                    human_message.recipient,
+                    human_message.content[:100],
+                )
 
         # Prepare tasks for asyncio.gather
         tasks = []
@@ -174,6 +218,13 @@ async def conduct_negotiations(
                     recipient,
                     message.get("content", ""),
                 )
+                await emit_event(event_sink, "message_added", {
+                    "phase": game.current_short_phase,
+                    "round_index": round_index,
+                    "sender": power_name,
+                    "recipient": recipient,
+                    "message": message.get("content", ""),
+                })
                 journal_recipient = f"to {recipient}" if recipient != GLOBAL else "globally"
                 agent.add_journal_entry(
                     f"Sent message {journal_recipient} in {game.current_short_phase}: "
@@ -183,4 +234,3 @@ async def conduct_negotiations(
 
     logger.info("Negotiation phase complete.")
     return game_history
-

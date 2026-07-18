@@ -213,6 +213,7 @@ def load_game_state(
     agents: Dict[str, "DiplomacyAgent"] = {}
     power_model_map: Dict[str, str] = {}
     powers_order = sorted(list(ALL_POWERS))
+    human_power = getattr(run_config, "human_power", "").upper().strip()
     
     # Parse token limits from run_config
     default_max_tokens = run_config.max_tokens if run_config and hasattr(run_config, 'max_tokens') else 16000
@@ -241,6 +242,9 @@ def load_game_state(
             raise ValueError("Cannot resume: 'state_agents' key missing in last completed phase.")
 
         for power_name, agent_data in last_phase_data["state_agents"].items():
+            if power_name == human_power:
+                logger.info("Skipping saved AI agent for human-controlled power %s.", human_power)
+                continue
             override_id = power_model_map.get(power_name)
             prompts_dir_from_config = (
                 run_config.prompts_dir_map.get(power_name)
@@ -340,11 +344,20 @@ async def initialize_new_game(
     else:
         game.power_model_map = assign_models_to_powers()
 
+    human_power = getattr(args, "human_power", "").upper().strip()
+    if human_power and human_power not in ALL_POWERS:
+        raise ValueError(f"Unknown human power '{human_power}'. Choose one of: {', '.join(sorted(ALL_POWERS))}.")
+    if human_power:
+        game.power_model_map[human_power] = "human"
+
     agents: Dict[str, DiplomacyAgent] = {}
     initialization_tasks = []
     logger.info("Initializing Diplomacy Agents for each power...")
 
     for power_name, model_id in game.power_model_map.items():
+        if power_name == human_power:
+            logger.info("%s is human-controlled; no model client will be initialized for it.", power_name)
+            continue
         if not game.powers[power_name].is_eliminated():
             # Determine the prompts directory for this power
             if hasattr(args, "prompts_dir_map") and args.prompts_dir_map:
@@ -392,4 +405,3 @@ async def initialize_new_game(
                 logger.info(f"Successfully initialized agent state for {power_name}.")
 
     return agents
-

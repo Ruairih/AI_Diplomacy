@@ -405,6 +405,14 @@ RETRYABLE_EXCEPTIONS = (
     ValueError,  # We explicitly raise this for empty responses, which might be a temporary glitch.
 )
 
+
+def _is_retryable_api_error(error: Exception) -> bool:
+    """Return whether an HTTP-style error may succeed on a later attempt."""
+    status = getattr(error, "status", None) or getattr(error, "status_code", None)
+    if status is None:
+        return True
+    return status in {408, 409, 429} or status >= 500
+
 async def run_llm_and_log(
     client: "BaseModelClient",
     prompt: str,
@@ -443,6 +451,15 @@ async def run_llm_and_log(
 
         except RETRYABLE_EXCEPTIONS as e:
             last_exception = e
+            if not _is_retryable_api_error(e):
+                logger.error(
+                    "LLM call for %s/%s failed with non-retryable HTTP status %s: %s",
+                    client.model_name,
+                    power_name,
+                    getattr(e, "status", None) or getattr(e, "status_code", None),
+                    e,
+                )
+                raise
             if attempt == attempts - 1:
                 # This was the last attempt, so we'll fall through to the final error handling.
                 break
@@ -461,20 +478,14 @@ async def run_llm_and_log(
             raise  # Re-raise to allow the application to exit cleanly.
 
         except Exception as e:
-            last_exception = e
-            if attempt == attempts - 1:
-                # This was the last attempt, so we'll fall through to the final error handling.
-                break
-
-            # Calculate exponential backoff with jitter
-            delay = backoff_base * (backoff_factor**attempt) + random.uniform(0, jitter)
             logger.error(
-                f"An unexpected error occurred during LLM call for {client.model_name}/{power_name}: {e}"
-                f"LLM call failed for {client.model_name}/{power_name} (Attempt {attempt + 1}/{attempts}). "
-                f"Error: {type(e).__name__}('{e}'). Retrying in {delay:.2f} seconds.",
+                "Unexpected error during LLM call for %s/%s: %s",
+                client.model_name,
+                power_name,
+                e,
                 exc_info=True,
             )
-            await asyncio.sleep(delay)
+            raise
 
     # This part of the code is only reached if all retry attempts have failed.
     final_error_message = (
