@@ -56,15 +56,25 @@ jobs:
 
       - name: Smoke test executable (serves UI + plays a demo game)
         shell: pwsh
+        timeout-minutes: 10
         run: |
+          # Redirect the server's console to files: a console no one drains
+          # can block stdout writes and wedge the event loop, and the files
+          # double as diagnostics on failure.
           $proc = Start-Process -FilePath "dist/AI-Diplomacy/AI-Diplomacy.exe" `
-            -ArgumentList "--no-browser","--port","8642" -PassThru
+            -ArgumentList "--no-browser","--port","8642" -PassThru `
+            -RedirectStandardOutput server_out.txt -RedirectStandardError server_err.txt
           Start-Sleep -Seconds 15
           try {
             python scripts/smoke_ws.py --url http://127.0.0.1:8642
             if ($LASTEXITCODE -ne 0) { throw "smoke test failed" }
           } finally {
             Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 1
+            Write-Host "=== server stdout (tail) ==="
+            if (Test-Path server_out.txt) { Get-Content server_out.txt -Tail 60 }
+            Write-Host "=== server stderr (tail) ==="
+            if (Test-Path server_err.txt) { Get-Content server_err.txt -Tail 60 }
           }
 
       - name: Package

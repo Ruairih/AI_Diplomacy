@@ -25,9 +25,13 @@ CALL_TIMEOUT = 90
 
 
 async def play(url: str) -> None:
-    timeout = aiohttp.ClientTimeout(total=60 * 60)
+    # Long-lived socket for the game; individual receives are bounded by
+    # CALL_TIMEOUT below, and plain HTTP probes get their own short timeout
+    # so a wedged server fails the smoke in seconds, not hours.
+    timeout = aiohttp.ClientTimeout(total=60 * 60, sock_connect=15)
+    probe_timeout = aiohttp.ClientTimeout(total=30)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.get(f"{url}/api/mapmeta") as response:
+        async with session.get(f"{url}/api/mapmeta", timeout=probe_timeout) as response:
             assert response.status == 200, f"mapmeta -> {response.status}"
             meta = await response.json()
             assert "PAR" in meta["provinces"], "map metadata incomplete"

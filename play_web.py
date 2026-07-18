@@ -129,4 +129,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    # Required before anything else in frozen Windows builds: without it,
+    # any multiprocessing spawn re-executes the whole app.
+    import multiprocessing
+
+    multiprocessing.freeze_support()
     main()
